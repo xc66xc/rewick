@@ -1,4 +1,4 @@
-import type { SessionRecord, TranscriptSegment } from '../../../shared/types'
+import { previousTurnLimits, type Answer, type AnswerRequest, type SessionRecord, type TranscriptSegment } from '../../../shared/types'
 
 export function newRecord(): SessionRecord {
   return { id: crypto.randomUUID(), createdAt: new Date().toISOString(), title: '未命名会话', segments: [], answers: [] }
@@ -13,8 +13,35 @@ export function mergeSegment(segments: TranscriptSegment[], incoming: Transcript
     : segment)
 }
 
-export function recentQuestion(segments: TranscriptSegment[]): string {
-  return segments.slice(-4).map(segment => segment.text).join('\n').trim().slice(-2400)
+export function recentQuestion(segments: TranscriptSegment[], pendingIds: string[]): string {
+  const recent = segments.slice(-4)
+  const pending = new Set(pendingIds)
+  let start = recent.length
+  while (start > 0 && pending.has(recent[start - 1].id)) start--
+  // A consumed sentence separates new speech from any older fragments still visible in the preview.
+  const unread = recent.slice(start)
+  const currentRound = unread.some(segment => segment.text.trim()) ? unread : recent
+  return currentRound.map(segment => segment.text).join('\n').trim().slice(-2400)
+}
+
+function turnExcerpt(text: string, limit: number): string {
+  if (text.length <= limit) return text
+  const omission = '\n[中间已省略]\n'
+  const available = limit - omission.length
+  const head = text.slice(0, Math.ceil(available / 2)).replace(/[\uD800-\uDBFF]$/, '')
+  const tail = text.slice(-Math.floor(available / 2)).replace(/^[\uDC00-\uDFFF]/, '')
+  return head + omission + tail
+}
+
+export function completedTurn(answer: Answer | undefined): AnswerRequest['previousTurn'] {
+  if (answer?.status !== 'complete' || answer.mode === 'algorithm' || !answer.text.trim()) return undefined
+  return { question: turnExcerpt(answer.question, previousTurnLimits.question), answer: turnExcerpt(answer.text, previousTurnLimits.answer) }
+}
+
+// Clicking an old transcript or assembling out-of-order fragments must not introduce a later answer.
+export function isNewTranscriptTail(segments: TranscriptSegment[], ids: string[], previousSegmentCount: number): boolean {
+  const start = segments.length - ids.length
+  return ids.length > 0 && start >= previousSegmentCount && ids.every((id, offset) => segments[start + offset].id === id)
 }
 
 export function formatTime(ms: number): string {

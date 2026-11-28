@@ -1,5 +1,6 @@
 import { algorithmLanguages } from '../../shared/algorithm-answer'
 import { productionPlatformUrl } from '../../shared/platform-transport'
+import { previousTurnLimits } from '../../shared/types'
 import { z } from 'zod'
 import { webSourceUrlSchema } from '../../shared/web-search'
 import { environmentSnapshotSchema } from './interview-validation'
@@ -131,6 +132,10 @@ export const answerRequestSchema = z.object({
   requestId: z.string().min(1).max(128),
   question: z.string().trim().min(1, '请先输入问题或等待字幕。').max(20_000),
   transcript: z.string().max(100_000),
+  previousTurn: z.object({
+    question: z.string().trim().min(1).max(previousTurnLimits.question),
+    answer: z.string().trim().min(1).max(previousTurnLimits.answer),
+  }).optional(),
   rewriteContext: questionRewriteContextSchema.optional(),
   environmentId: z.string().min(1).max(128).optional(),
 })

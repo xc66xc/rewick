@@ -13,17 +13,109 @@ function setup(initial: Partial<AutoAnswerSnapshot> = {}) {
   const snapshot: AutoAnswerSnapshot = { active: true, busy: false, editing: false, pauseMs: 1500, segments: [], ...initial }
   const answer = vi.fn<(selection: TranscriptQuestionSelection) => void>()
   const onState = vi.fn<(state: AutoAnswerState) => void>()
-  const coordinator = new AutoAnswerCoordinator({ read: () => snapshot, answer, onState })
+  const onFiltered = vi.fn()
+  const coordinator = new AutoAnswerCoordinator({ read: () => snapshot, answer, onState, onFiltered })
   coordinators.push(coordinator)
   function receive(incoming: TranscriptSegment, displayed = incoming) {
     const index = snapshot.segments.findIndex(value => value.id === incoming.id)
     snapshot.segments = index === -1 ? [...snapshot.segments, displayed] : snapshot.segments.map(value => value.id === incoming.id ? displayed : value)
     coordinator.receive(incoming)
   }
-  return { snapshot, answer, onState, coordinator, receive }
+  return { snapshot, answer, onState, onFiltered, coordinator, receive }
 }
 
 describe('automatic answers after a finished interviewer question', () => {
+  it('holds whole announcements through a pause and answers the next real utterance once', () => {
+    const { receive, coordinator, answer, onState } = setup({ pauseMs: 1000 })
+    receive(segment('intro', '我有一个场景题。'))
+    vi.advanceTimersByTime(3500)
+    expect(onState).toHaveBeenLastCalledWith('listening')
+    expect(answer).not.toHaveBeenCalled()
+    receive(segment('intro', '我有一个场景题。'))
+    receive(segment('feedback', '嗯。'))
+    vi.advanceTimersByTime(2000)
+    expect(answer).not.toHaveBeenCalled()
+    receive(segment('body', '订单超时要重试'))
+    vi.advanceTimersByTime(999)
+    expect(answer).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(answer).toHaveBeenCalledExactlyOnceWith({
+      question: '我有一个场景题。\n订单超时要重试', transcript: '我有一个场景题。\n嗯。\n订单超时要重试', segmentIds: ['intro', 'feedback', 'body'],
+    })
+    coordinator.refresh()
+    vi.advanceTimersByTime(60_000)
+    expect(answer).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['我出个场景题，订单重复提交怎么处理？', '你平时怎么准备开放题？', '假设订单重复提交，你怎么处理？', '场景题？', '这不是场景题', '“我出个场景题”是什么意思？'])(
+    'uses the configured quiet period for actual questions and discussion: %s', text => {
+      const { receive, answer } = setup({ pauseMs: 1000 })
+      receive(segment('one', text))
+      vi.advanceTimersByTime(1000)
+      expect(answer).toHaveBeenCalledExactlyOnceWith({ question: text, transcript: text, segmentIds: ['one'] })
+    })
+
+  it('handles a repeated, segmented announcement and queues only the completed question while busy', () => {
+    const { snapshot, coordinator, receive, answer, onState } = setup({ busy: true })
+    receive(segment('first', '下面问你一个'))
+    receive(segment('second', '开放性的问题。'))
+    receive(segment('repeat', '来道开放题！'))
+    vi.advanceTimersByTime(3000)
+    expect(onState).toHaveBeenLastCalledWith('listening')
+    expect(answer).not.toHaveBeenCalled()
+    receive(segment('body', '怎么在成本和延迟间取舍？'))
+    vi.advanceTimersByTime(1500)
+    expect(onState).toHaveBeenLastCalledWith('queued')
+    snapshot.busy = false
+    coordinator.refresh()
+    expect(answer.mock.calls[0][0].question).toBe('下面问你一个\n开放性的问题。\n来道开放题！\n怎么在成本和延迟间取舍？')
+  })
+
+  it('expires only the announcement, clears its preview IDs and preserves its transcript', () => {
+    const { receive, answer, onFiltered } = setup()
+    receive(segment('intro', '我出一道场景题。'))
+    vi.advanceTimersByTime(60_000)
+    expect(answer).not.toHaveBeenCalled()
+    expect(onFiltered).toHaveBeenCalledExactlyOnceWith(0, ['intro'])
+    receive(segment('intro', '我出一道场景题。'))
+    receive(segment('later', '介绍一下昨天的项目。'))
+    vi.advanceTimersByTime(1500)
+    expect(answer).toHaveBeenCalledExactlyOnceWith({
+      question: '介绍一下昨天的项目。', transcript: '我出一道场景题。\n介绍一下昨天的项目。', segmentIds: ['later'],
+    })
+  })
+
+  it('keeps a question started just before the deadline and accepts a revision to the same utterance', () => {
+    const { receive, answer } = setup()
+    receive(segment('intro', '我出个场景题'))
+    vi.advanceTimersByTime(59_500)
+    receive(segment('intro', '我出个场景题，付款超时', false))
+    vi.advanceTimersByTime(5000)
+    expect(answer).not.toHaveBeenCalled()
+    receive(segment('intro', '我出个场景题，付款超时怎么处理？'))
+    vi.advanceTimersByTime(1500)
+    expect(answer).toHaveBeenCalledExactlyOnceWith({
+      question: '我出个场景题，付款超时怎么处理？', transcript: '我出个场景题，付款超时怎么处理？', segmentIds: ['intro'],
+    })
+  })
+
+  it.each(['manual', 'editing', 'disable'])('discards a held opening on %s takeover', boundary => {
+    const { snapshot, coordinator, receive, answer } = setup()
+    receive(segment('intro', '下面问你一个开放性问题'))
+    vi.advanceTimersByTime(2000)
+    if (boundary === 'manual') coordinator.acknowledge()
+    if (boundary === 'editing') coordinator.dismissPending('intro')
+    if (boundary === 'disable') {
+      snapshot.active = false
+      coordinator.refresh()
+      snapshot.active = true
+      coordinator.refresh()
+    }
+    receive(segment('next', '介绍一下昨天的项目。'))
+    vi.advanceTimersByTime(1500)
+    expect(answer.mock.calls.map(([value]) => value.question)).toEqual(['介绍一下昨天的项目。'])
+  })
+
   it.each(['嗯', '嗯嗯。', '嗯，好的，对。', '明白了', '是的', '没错', '哦！', '行，懂了，好吧', 'OK', 'Okay, yeah.', 'uh-huh', 'ｍｍ－ｈｍｍ'])('ignores pure feedback without removing its transcript: %s', text => {
     const { snapshot, receive, answer, onState, coordinator } = setup()
     receive(segment('feedback', text))

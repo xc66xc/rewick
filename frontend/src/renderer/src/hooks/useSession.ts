@@ -6,7 +6,8 @@ import type { AppEvent, AsrStatus, DesktopBridge, EnvironmentInput, SessionRecor
 import { resolveInterviewSettings } from '../../../shared/interview-settings'
 import { AudioCapture } from '../audio/capture'
 import { errorMessage } from './useSettings'
-import { newRecord, recentQuestion, recordHasContent } from './sessionHelpers'
+import { completedTurn, isNewTranscriptTail, newRecord, recentQuestion, recordHasContent } from './sessionHelpers'
+import { isScenarioPreamble } from './scenarioPreamble'
 import { useTranscriptEditing } from './useTranscriptEditing'
 import { isAnswerModelReady, isAsrReady, useAutoAnswer } from './useAutoAnswer'
 import { useQuestionPreview } from './useQuestionPreview'
@@ -46,6 +47,7 @@ export function useSession(bridge: DesktopBridge | undefined, settings: Settings
   const asrId = useRef<string | null>(null)
   const pendingAsrEvents = useRef<AppEvent[]>([])
   const requestId = useRef<string | null>(null)
+  const lastLiveSubmission = useRef<{ id: string; segmentCount: number } | null>(null)
   const recognizing = useRef(false)
   const capture = useRef<AudioCapture | null>(null)
   const permittedCapture = useRef<AudioCapture | null>(null)
@@ -90,7 +92,10 @@ export function useSession(bridge: DesktopBridge | undefined, settings: Settings
   const automatic = useAutoAnswer({ settingsRef, saveSettings,
     read: () => ({ source: sourceRef.current, status: statusRef.current, busy: requestId.current !== null,
       editing: isEditing(), assembling: questionAssemblingRef.current || switchingSource.current, segments: recordRef.current.segments }),
-    onFiltered: (count, ids) => { observation.feedback(count); preview.consume(ids) },
+    onFiltered: (count, ids) => {
+      if (count > 0) observation.feedback(count)
+      preview.consume(ids)
+    },
     onAnswer: selection => { void generate(selection, true) },
   })
   useEffect(() => { automatic.coordinator.current?.refresh() }, [settings.autoAnswer, settings.llm, settings.platform, settings.serviceSelections, settings.customServices, source, status, busy])
@@ -204,25 +209,32 @@ export function useSession(bridge: DesktopBridge | undefined, settings: Settings
   }
   async function generate(selected?: TranscriptQuestionSelection, isAutomatic = false, screenshot = false) {
     if (changingTarget.current || screenshot && recognizing.current) return
+    const typedQuestion = questionRef.current.trim()
+    let prompt = screenshot ? screenshotQuestion : selected ? selected.question.trim() : typedQuestion || recentQuestion(recordRef.current.segments, preview.ids())
+    const previous = recordRef.current.answers.at(-1)
+    const algorithm = screenshot || !selected && !isAutomatic && !!typedQuestion && previous?.mode === 'algorithm'
+    const previewText = preview.read()?.text.trim().replace(/\s+/g, ' ')
+    if (!isAutomatic && !algorithm && isScenarioPreamble(prompt)) return
     if (!isAutomatic) automatic.coordinator.current?.acknowledge()
     if (!bridge) { setError('请在 掌灯 Rewick 桌面应用中连接模型。'); return }
     if (screenshot && !bridge.recognizeScreenshot) { setError('当前客户端不支持截图识别，请更新桌面应用。'); return }
     if (!isAnswerModelReady(settingsRef.current)) {
       setError('请在设置中登录已开通回答的平台账号，或填写回答模型 API Key。'); return
     }
-    let prompt = screenshot ? screenshotQuestion : selected ? selected.question.trim() : questionRef.current.trim() || recentQuestion(recordRef.current.segments)
     if (!prompt) { setError('输入一个面试问题，或先开始转写。'); return }
-    const previous = recordRef.current.answers.at(-1)
-    const algorithm = screenshot || !selected && !isAutomatic && Boolean(questionRef.current.trim()) && previous?.mode === 'algorithm'
     let language: AlgorithmLanguage = previous?.language ?? 'Java'
     const algorithmContext = !screenshot && algorithm ? algorithmConversation(recordRef.current.answers) : ''
-    const typedQuestion = questionRef.current.trim()
-    const previewText = preview.read()?.text.trim().replace(/\s+/g, ' ')
     const sourceIds = algorithm ? [] : selected ? selected.segmentIds ?? []
       : !typedQuestion ? preview.ids()
         : questionAssemblingRef.current ? [...assembledSegmentIds.current]
           : typedQuestion.replace(/\s+/g, ' ') === previewText ? preview.ids() : []
     const id = crypto.randomUUID(), operationId = crypto.randomUUID(), recordId = recordRef.current.id
+    const prior = lastLiveSubmission.current
+    const segments = recordRef.current.segments
+    const liveTurn = !algorithm && (isAutomatic || (!selected && !!typedQuestion && !questionAssemblingRef.current)
+      || isNewTranscriptTail(segments, sourceIds, prior?.segmentCount ?? 0))
+    const previousTurn = liveTurn && previous && prior?.id === previous.id ? completedTurn(previous) : undefined
+    lastLiveSubmission.current = liveTurn ? { id, segmentCount: segments.length } : null
     observation.begin(operationId, id)
     attachEnvironment()
     requestId.current = id
@@ -250,6 +262,7 @@ export function useSession(bridge: DesktopBridge | undefined, settings: Settings
         ? questionRewriteContext(recordRef.current.segments, prompt, sourceIds) : undefined
       await bridge.generateAnswer({ requestId: id, operationId,
         ...(algorithm ? { mode: 'algorithm', language, algorithmContext } : {}),
+        ...(previousTurn ? { previousTurn } : {}),
         ...(isAutomatic && selected?.autoWaitMs !== undefined ? { autoWaitMs: selected.autoWaitMs } : {}), question: prompt, transcript: transcript.slice(-18000), ...(rewriteContext ? { rewriteContext } : {}),
         ...(settingsRef.current.interviewEnvironment ? { environmentId: settingsRef.current.interviewEnvironment.id } : {}) })
     } catch (reason) { handleEvent({ kind: 'answer-error', requestId: id, message: errorMessage(reason) }) }
@@ -263,6 +276,7 @@ export function useSession(bridge: DesktopBridge | undefined, settings: Settings
     await generate({ question: segments[index].text, transcript: segments.slice(0, index + 1).map(segment => segment.text).join('\n'), segmentIds: [segmentId] })
   }
   async function cancel() {
+    lastLiveSubmission.current = null
     automatic.coordinator.current?.acknowledge()
     const cancelledId = requestId.current
     try {
@@ -272,6 +286,7 @@ export function useSession(bridge: DesktopBridge | undefined, settings: Settings
   }
   function handleEvent(event: AppEvent) {
     if (event.kind === 'session-stopping') {
+      lastLiveSubmission.current = null
       operation.current++; automatic.coordinator.current?.acknowledge(); updateStatus('idle')
       const current = recordRef.current
       const saved = snapshotForSave({ ...current, answers: current.answers.map(answer => answer.status === 'streaming' ? { ...answer, status: 'cancelled' as const } : answer) })
@@ -281,7 +296,10 @@ export function useSession(bridge: DesktopBridge | undefined, settings: Settings
       return
     }
     if (event.kind === 'window-mode' || event.kind === 'recording-progress') return
-    if (event.kind === 'session-ended' || event.kind === 'session-paused' || event.kind === 'session-restored') return
+    if (event.kind === 'session-ended' || event.kind === 'session-paused' || event.kind === 'session-restored') {
+      lastLiveSubmission.current = null
+      return
+    }
     if (event.kind === 'wallet-changed') {
       if (event.wallet.session?.status !== 'active') { void stop(); void cancel(); void persist(true).catch(reason => setError(errorMessage(reason))) }
       return
@@ -395,6 +413,7 @@ export function useSession(bridge: DesktopBridge | undefined, settings: Settings
     finally { changingTarget.current = false }
   }
   function clearSession() {
+    lastLiveSubmission.current = null
     automatic.coordinator.current?.acknowledge()
     preview.reset()
     clearTranscriptEdits(); updateRecord(newRecord); setQuestion(''); setElapsed(0); setError('')
@@ -428,6 +447,7 @@ export function useSession(bridge: DesktopBridge | undefined, settings: Settings
     } else { await bridge.saveEnvironment(input) }
   }
   async function prepareRecording(interviewSessionId: string) {
+    if (interviewSessionId !== recordRef.current.interviewSessionId) lastLiveSubmission.current = null
     attachEnvironment()
     updateRecord(current => ({ ...current, interviewSessionId,
       title: current.title === '未命名会话' ? settingsRef.current.interviewEnvironment?.name ?? '面试录音' : current.title }))
