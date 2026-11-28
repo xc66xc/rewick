@@ -116,9 +116,10 @@ describe('production multi-question answer orchestration', () => {
 
   it.each([1, 3, 5])('negotiates one extraction and one reference batch for N=%s while making one complete final answer', async count => {
     const questions = extractedQuestions(count)
-    const raw = `开场背景 Reactor 与流式链路。${questions.map(question => question.question).join(' ')}`
+    const raw = `我出一道场景题。开场背景 Reactor 与流式链路。${questions.map(question => question.question).join(' ')}`
+    const previousTurn = { question: '上一个问题是如何收集运行证据。', answer: '上一轮建议先记录任务状态。' }
     const f = fixture({ questions, respond: call => call.url.endsWith('/web-search') ? webResponse(JSON.parse(String(call.init.body)).query) : undefined })
-    await f.start('multi', { question: raw })
+    await f.start('multi', { question: raw, previousTurn })
     await f.waitComplete('multi')
     expect(f.matching('/questions/rewrite')).toHaveLength(1)
     expect(JSON.parse(String(f.matching('/questions/rewrite')[0].init.body)).resultFormat).toBe('questions-v1')
@@ -129,6 +130,11 @@ describe('production multi-question answer orchestration', () => {
     expect(f.matching('/chat/completions')).toHaveLength(1)
     const input = JSON.parse(f.finalPayload().messages[1].content)
     expect(input.question).toBe(raw)
+    expect(input.previousTurn).toEqual(previousTurn)
+    for (const call of f.calls.filter(call => !call.url.endsWith('/chat/completions'))) {
+      expect(String(call.init.body)).not.toContain(previousTurn.answer)
+      expect(String(call.init.body)).not.toContain(previousTurn.question)
+    }
     expect(input.questions).toEqual(questions)
     expect(input).not.toHaveProperty('rewrittenQuestion')
     expect(input.questionRetrieval).toHaveLength(count)

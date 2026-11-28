@@ -134,6 +134,100 @@ function segment(text: string, overrides: Partial<TranscriptSegment> = {}): Tran
 }
 
 describe('submitting the current question', () => {
+  it('keeps a standalone typed announcement in the composer until the question is supplied', async () => {
+    const { result, bridge, run } = setup(true)
+    await run(() => result.current.setQuestion('下面问你一个开放性问题。'))
+    await run(() => result.current.generate())
+    expect(result.current.question).toBe('下面问你一个开放性问题。')
+    expect(result.current.record.answers).toEqual([])
+    expect(bridge.generateAnswer).not.toHaveBeenCalled()
+    await run(() => result.current.setQuestion(result.current.question + '怎么权衡成本和延迟？'))
+    await run(() => result.current.generate())
+    expect(bridge.generateAnswer).toHaveBeenCalledTimes(1)
+    expect(bridge.generateAnswer.mock.calls[0][0].question).toBe('下面问你一个开放性问题。怎么权衡成本和延迟？')
+  })
+
+  it('keeps a pending spoken opener out of blank-composer submissions and expires only its preview', async () => {
+    const { result, bridge, run, emit, receive } = setup(true)
+    await run(() => result.current.start())
+    await receive(segment('上一轮的完整问题？', { id: 'prior', isFinal: true }))
+    await run(() => { vi.advanceTimersByTime(1500) })
+    await emit({ kind: 'answer-done', requestId: bridge.generateAnswer.mock.calls[0][0].requestId, cancelled: false })
+    await receive(segment('我出个场景题。', { id: 'preamble', isFinal: true }))
+    await run(() => { vi.advanceTimersByTime(1500) })
+    await run(() => result.current.generate())
+    expect(bridge.generateAnswer).toHaveBeenCalledTimes(1)
+    expect(result.current.questionPreview?.text).toBe('我出个场景题。')
+    await run(() => { vi.advanceTimersByTime(60_000) })
+    expect(result.current.questionPreview).toBeUndefined()
+    expect(result.current.record.segments.at(-1)?.text).toBe('我出个场景题。')
+    expect(bridge.generateAnswer).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses only new pending speech as the next question after an answered scenario', async () => {
+    const { result, bridge, run, emit, receive } = setup(true)
+    await run(() => result.current.start())
+    await receive(segment('我出个场景题，支付重试怎么防重？', { isFinal: true }))
+    await run(() => result.current.generate())
+    const id = bridge.generateAnswer.mock.calls[0][0].requestId
+    await emit({ kind: 'answer-delta', requestId: id, delta: '我会优先确认扣款状态。' })
+    await emit({ kind: 'answer-done', requestId: id, cancelled: false })
+    await receive(segment('什么是 SSE？', { id: 'new-topic', isFinal: true }))
+    await run(() => result.current.generate())
+    const next = bridge.generateAnswer.mock.calls[1][0]
+    expect(next.question).toBe('什么是 SSE？')
+    expect(next.transcript).toContain('我出个场景题')
+    expect(next.previousTurn?.question).toBe('我出个场景题，支付重试怎么防重？')
+  })
+
+  it('passes bounded head and tail of only the immediately completed turn for a typed follow-up', async () => {
+    const { result, bridge, run, emit } = setup(true)
+    const question = '我有一个场景题。' + '甲'.repeat(1200) + '约束是同一用户可多次下单。'
+    const answer = '可以用业务请求标识。' + '乙'.repeat(800) + '每次独立购买使用新标识。'
+    await run(() => result.current.setQuestion(question))
+    await run(() => result.current.generate())
+    const first = bridge.generateAnswer.mock.calls[0][0]
+    expect(first.previousTurn).toBeUndefined()
+    await emit({ kind: 'answer-delta', requestId: first.requestId, delta: answer })
+    await emit({ kind: 'answer-done', requestId: first.requestId, cancelled: false })
+    await run(() => result.current.setQuestion('如果限购一次呢？'))
+    await run(() => result.current.generate())
+    const second = bridge.generateAnswer.mock.calls[1][0]
+    expect(second.question).toBe('如果限购一次呢？')
+    expect(second.previousTurn?.question).toMatch(/^我有一个场景题。甲+\s+\[中间已省略\]\s+甲+约束是同一用户可多次下单。$/)
+    expect(second.previousTurn?.answer).toMatch(/^可以用业务请求标识。乙+\s+\[中间已省略\]\s+乙+每次独立购买使用新标识。$/)
+    expect(second.previousTurn?.question).toHaveLength(1000)
+    expect(second.previousTurn?.answer).toHaveLength(600)
+    expect(second.transcript).toBe('')
+    await emit({ kind: 'answer-done', requestId: second.requestId, cancelled: true })
+    await run(() => result.current.setQuestion('接着问。'))
+    await run(() => result.current.generate())
+    expect(bridge.generateAnswer.mock.calls[2][0].previousTurn).toBeUndefined()
+  })
+
+  it.each(['单条旧转写', '手动组合旧转写', '新面试'] as const)('isolates a past answer across %s', async boundary => {
+    const { result, bridge, run, emit, receive } = setup(true)
+    await run(() => result.current.prepareRecording('interview-one'))
+    await run(() => result.current.start())
+    await receive(segment('早先的问题？', { isFinal: true }))
+    await run(() => result.current.setQuestion('我出个场景题，如果支付超时怎么处理？'))
+    await run(() => result.current.generate())
+    const id = bridge.generateAnswer.mock.calls[0][0].requestId
+    await emit({ kind: 'answer-delta', requestId: id, delta: '我会先查交易状态。' })
+    await emit({ kind: 'answer-done', requestId: id, cancelled: false })
+    if (boundary === '单条旧转写') await run(() => result.current.answerSegment('sentence-one'))
+    if (boundary === '手动组合旧转写') {
+      await run(() => { result.current.appendSegmentToQuestion('sentence-one') })
+      await run(() => result.current.generate())
+    }
+    if (boundary === '新面试') {
+      await run(() => result.current.prepareRecording('interview-two'))
+      await run(() => result.current.setQuestion('换一个情况呢？'))
+      await run(() => result.current.generate())
+    }
+    expect(bridge.generateAnswer.mock.calls[1][0].previousTurn).toBeUndefined()
+  })
+
   it('freezes only final rewrite context at submission and does not resubmit on live subtitle changes', async () => {
     const { result, bridge, run, receive } = setup()
     const settings = await bridge.getSettings()

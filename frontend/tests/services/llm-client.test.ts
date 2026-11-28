@@ -41,10 +41,13 @@ describe('LlmClient', () => {
     const events: AppEvent[] = []
     client = new LlmClient(structuredClone(defaultSettings), 'fixture-key', event => events.push(event), source === 'platform')
     const rewrite = { status: 'rewritten' as const, question: '如何设计缓存并确保缓存与数据库的一致性？', reason: null, model: 'rewrite-model', durationMs: 20, platformVersion: 3 }
-    await client.generate(request, undefined, rewrite)
+    const previousTurn = { question: '我有一个场景题，缓存刚失效时请求太多怎么办？', answer: '我会先合并同一个键的并发请求。' }
+    await client.generate({ ...request, previousTurn }, undefined, rewrite)
     const sent = JSON.parse(String(fetcher.mock.calls[0][1]?.body))
-    expect(JSON.parse(sent.messages[1].content)).toMatchObject({ question: request.question, rewrittenQuestion: rewrite.question })
+    expect(JSON.parse(sent.messages[1].content)).toMatchObject({ question: request.question, rewrittenQuestion: rewrite.question, previousTurn })
     expect(sent.messages[0].content).toContain('两者不一致时以原话为准')
+    expect(sent.messages[0].content).toContain('明确宣布本轮是场景题或开放题')
+    expect(sent.messages[0].content).not.toContain(previousTurn.answer)
     expect(events.find(event => event.kind === 'answer-request')?.modelInput.messages).toEqual(sent.messages)
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
@@ -67,13 +70,16 @@ describe('LlmClient', () => {
     settings.context.text = 'private biography must not be sent'
     const events: AppEvent[] = []
     client = new LlmClient(settings, 'test-key', event => events.push(event))
-    await client.generate({ ...request, mode: 'algorithm', language: 'Java', algorithmContext: '之前的题目与解答', transcript: 'private transcript' })
+    await client.generate({ ...request, mode: 'algorithm', language: 'Java', algorithmContext: '之前的题目与解答', transcript: 'private transcript',
+      previousTurn: { question: '我有一个开放题。', answer: 'private interview answer' } })
     const sent = JSON.parse(String(fetcher.mock.calls[0][1]?.body))
     expect(sent.messages[0].content).toContain('完整可用的代码')
     expect(sent.messages[0].content).toContain('Java')
     expect(sent.messages[1].content).toContain('之前的题目与解答')
     expect(JSON.stringify(sent)).not.toContain('private biography')
     expect(JSON.stringify(sent)).not.toContain('private transcript')
+    expect(JSON.stringify(sent)).not.toContain('previousTurn')
+    expect(JSON.stringify(sent)).not.toContain('private interview answer')
     expect(events.some(event => event.kind === 'answer-delta' && event.delta.includes('```java'))).toBe(true)
   })
 
@@ -347,6 +353,17 @@ describe('LlmClient', () => {
     expect(events[0]).toMatchObject({ kind: 'answer-error', requestId: request.requestId })
     expect(events.some((event) => event.kind === 'answer-request')).toBe(false)
     expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { question: '问'.repeat(1001), answer: '上一轮回答' },
+    { question: '上一轮问题', answer: '答'.repeat(601) },
+  ])('rejects an oversized previous turn before making a model call', async previousTurn => {
+    const fetcher = vi.fn()
+    vi.stubGlobal('fetch', fetcher)
+    client = new LlmClient(defaultSettings, 'fixture-key', () => undefined)
+    await expect(client.generate({ ...request, previousTurn })).rejects.toThrow()
+    expect(fetcher).not.toHaveBeenCalled()
   })
 
   it('captures the exact request before fetch and keeps its context independent of later edits', async () => {

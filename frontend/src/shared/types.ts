@@ -208,7 +208,20 @@ export interface SessionRecord {
   answers: Answer[]
   interviewEnvironment?: InterviewEnvironmentSnapshot
 }
-export interface AnswerRequest { mode?: 'algorithm'; language?: ScreenshotLanguage; algorithmContext?: string; requestId: string; question: string; transcript: string; rewriteContext?: string[]; environmentId?: string; operationId?: string; autoWaitMs?: number }
+export const previousTurnLimits = { question: 1000, answer: 600 } as const
+export interface AnswerRequest {
+  mode?: 'algorithm'
+  language?: ScreenshotLanguage
+  algorithmContext?: string
+  requestId: string
+  question: string
+  transcript: string
+  previousTurn?: { question: string; answer: string }
+  rewriteContext?: string[]
+  environmentId?: string
+  operationId?: string
+  autoWaitMs?: number
+}
 export type AsrStatus = 'connecting' | 'listening' | 'stopping' | 'idle' | 'error'
 export interface WalletState {
   background?: Pick<Settings, 'context' | 'interviewTarget' | 'interviewEnvironment'> | null
