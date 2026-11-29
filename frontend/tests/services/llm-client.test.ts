@@ -47,6 +47,7 @@ describe('LlmClient', () => {
     expect(JSON.parse(sent.messages[1].content)).toMatchObject({ question: request.question, rewrittenQuestion: rewrite.question, previousTurn })
     expect(sent.messages[0].content).toContain('两者不一致时以原话为准')
     expect(sent.messages[0].content).toContain('明确宣布本轮是场景题或开放题')
+    for (const tag of ['scenario', 'open', 'ordinary']) expect(sent.messages[0].content).toContain(`[[rewick:${tag}]]`)
     expect(sent.messages[0].content).not.toContain(previousTurn.answer)
     expect(events.find(event => event.kind === 'answer-request')?.modelInput.messages).toEqual(sent.messages)
     expect(fetcher).toHaveBeenCalledTimes(1)
@@ -64,7 +65,8 @@ describe('LlmClient', () => {
   })
 
   it('sends algorithm instructions and follow-ups without interview biography or retrieval', async () => {
-    const fetcher = vi.fn(async (_url: string | URL | Request, _options?: RequestInit) => Response.json({ choices: [{ message: { content: '思路\n```java\nclass Solution {}\n```' } }] }))
+    const algorithmBody = '[[rewick:open]]\n思路\n```java\nclass Solution {}\n```'
+    const fetcher = vi.fn(async (_url: string | URL | Request, _options?: RequestInit) => Response.json({ choices: [{ message: { content: algorithmBody } }] }))
     vi.stubGlobal('fetch', fetcher)
     const settings = structuredClone(defaultSettings)
     settings.context.text = 'private biography must not be sent'
@@ -80,7 +82,62 @@ describe('LlmClient', () => {
     expect(JSON.stringify(sent)).not.toContain('private transcript')
     expect(JSON.stringify(sent)).not.toContain('previousTurn')
     expect(JSON.stringify(sent)).not.toContain('private interview answer')
-    expect(events.some(event => event.kind === 'answer-delta' && event.delta.includes('```java'))).toBe(true)
+    expect(JSON.stringify(sent)).not.toContain('[[rewick:')
+    expect(events.find(event => event.kind === 'answer-delta')).toEqual({ kind: 'answer-delta', requestId: request.requestId, delta: algorithmBody })
+  })
+
+  it('attaches a streamed strategy to the first visible body delta, once', async () => {
+    const chunks = [...'[[rewick:scenario]]\r\n', '\n', '先看流量。', '再看队列。']
+    const stream = chunks.map(content => 'data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\n').join('')
+    const fetcher = vi.fn(async () => new Response(stream + 'data: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } }))
+    vi.stubGlobal('fetch', fetcher)
+    const events: AppEvent[] = []
+    client = new LlmClient(defaultSettings, 'test-key', event => events.push(event), true)
+    await client.generate(request)
+    expect(events.filter(event => event.kind === 'answer-delta')).toEqual([
+      { kind: 'answer-delta', requestId: request.requestId, delta: '\n' },
+      { kind: 'answer-delta', requestId: request.requestId, delta: '先看流量。', answerStrategy: 'scenario' },
+      { kind: 'answer-delta', requestId: request.requestId, delta: '再看队列。' },
+    ])
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['] ', ' ', ''])('streams the inline body of an unclosed marker as it arrives (separator %j)', async separator => {
+    const chunks = ['[[rew', 'ick:open', separator, '我会', '先检查流量。']
+    const stream = chunks.map(content => 'data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\n').join('')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream + 'data: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } })))
+    const events: AppEvent[] = []
+    client = new LlmClient(defaultSettings, 'test-key', event => events.push(event))
+    await client.generate(request)
+    expect(events.filter(event => event.kind === 'answer-delta')).toEqual([
+      { kind: 'answer-delta', requestId: request.requestId, delta: '我会' },
+      { kind: 'answer-delta', requestId: request.requestId, delta: '先检查流量。' },
+    ])
+  })
+
+  it.each([
+    ['\n[[rewick:open]]\n我会先了解约束。', '我会先了解约束。', 'open'],
+    ['[[rewick:ordinary]]\n它是单向数据流。', '它是单向数据流。', 'ordinary'],
+    ['[[rewick:unknown]]\n保留这段回答。', '保留这段回答。', undefined],
+    ['[[rewick:scenario]]缺少换行。', '缺少换行。', undefined],
+    ['[', '[', undefined],
+    ['[[wiki]] 在正文中提及 [[rewick:scenario]]。', '[[wiki]] 在正文中提及 [[rewick:scenario]]。', undefined],
+  ])('preserves JSON answer content and only trusts a recognized first line: %s', async (content, expected, answerStrategy) => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ choices: [{ message: { content } }] })))
+    const events: AppEvent[] = []
+    client = new LlmClient(defaultSettings, 'test-key', event => events.push(event))
+    await client.generate(request)
+    expect(events.find(event => event.kind === 'answer-delta')).toEqual({
+      kind: 'answer-delta', requestId: request.requestId, delta: expected, ...(answerStrategy && { answerStrategy }),
+    })
+  })
+
+  it.each(['[[rewick:scenario]]\n', '[[rewick:ope'])('rejects responses with only protocol metadata: %s', async content => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ choices: [{ message: { content } }] })))
+    const events: AppEvent[] = []
+    client = new LlmClient(defaultSettings, 'test-key', event => events.push(event))
+    await expect(client.generate(request)).rejects.toThrow('未返回可展示的回答')
+    expect(events.map(event => event.kind)).toEqual(['answer-request', 'answer-error'])
   })
 
   it.each(jobExperienceLevels.flatMap(level => (['technical', 'general', 'hr'] as const).flatMap(interviewType => (['concise', 'detailed'] as const).flatMap(style => [false, true].map(platform => [level, interviewType, style, platform] as const)))))('uses %s with %s/%s in actual and recorded messages (platform=%s)', async (level, interviewType, style, platform) => {

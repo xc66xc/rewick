@@ -821,13 +821,18 @@ describe('actual model input attached to an answer', () => {
     expect(result.current.record.answers[0]).toMatchObject({ modelInput: input, status: 'streaming', text: '' })
     expect(bridge.saveSession).not.toHaveBeenCalled()
 
-    await emit({ kind: 'answer-delta', requestId: id, delta: '我会先更新数据库，' })
+    await emit({ kind: 'answer-delta', requestId: 'stale-request', delta: '过期内容', answerStrategy: 'open' })
+    expect(result.current.record.answers[0].answerStrategy).toBeUndefined()
+    await emit({ kind: 'answer-delta', requestId: id, delta: '我会先更新数据库，', answerStrategy: 'scenario' })
+    expect(result.current.record.answers[0].answerStrategy).toBe('scenario')
     expect(result.current.busy).toBe(true)
     await emit({ kind: 'answer-delta', requestId: id, delta: '再删除缓存。' })
     await emit({ kind: 'answer-done', requestId: id, cancelled: false })
     expect(result.current.busy).toBe(false)
     expect(result.current.record.answers[0]).toMatchObject({ modelInput: input, status: 'complete', text: '我会先更新数据库，再删除缓存。' })
-    await waitFor(() => expect(bridge.saveSession.mock.calls.at(-1)?.[0].answers[0].modelInput).toEqual(input))
+    await waitFor(() => expect(bridge.saveSession.mock.calls.at(-1)?.[0].answers[0]).toMatchObject({
+      modelInput: input, answerStrategy: 'scenario', text: '我会先更新数据库，再删除缓存。',
+    }))
     await emit({ kind: 'answer-request', requestId: id, modelInput: modelInput('完成后的过期输入') })
     expect(result.current.record.answers[0].modelInput).toEqual(input)
   })

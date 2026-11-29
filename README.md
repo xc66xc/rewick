@@ -9,6 +9,15 @@
 <img src="assets/readme/compact.png" alt="Rewick 紧凑回答窗口" width="360" />
 
 <details>
+<summary>口语回答的题型标签</summary>
+
+工作台、紧凑模式和会话记录在“口语回答”旁显示本次模型选用的“场景题”或“开放题”标签。普通问题只显示“口语回答”。
+
+<img src="assets/readme/answer-strategy-labels.png" alt="三条口语回答中，支付重试题标为场景题，检索方案选择题标为开放题，SSE 定义题没有标签" width="576" />
+
+</details>
+
+<details>
 <summary>整理问题与面试官原话</summary>
 
 紧凑模式将成功整理的问题放在原话上方，以右侧对齐和短箭头关联；多个问题在同一个淡紫小气泡内按顺序换行，保留模型措辞。下图为实际组件的合成示例，开发版与安装版均可显示。
@@ -107,7 +116,7 @@
 | `deploy/` | PostgreSQL/pgvector 镜像、Compose 与通用部署文件 |
 | `scripts/backend.mjs` | Maven Wrapper 统一入口 |
 
-三个应用模块独立版本化。桌面当前版本由 `frontend/package.json` 统一维护，为 **2.8.0**，管理端目前为 **2.10.0**，后端为 **2.8.2**。macOS 与 Windows 使用相同的三段应用版本号。
+三个应用模块独立版本化。桌面当前版本由 `frontend/package.json` 统一维护，为 **2.9.0**，管理端目前为 **2.10.0**，后端为 **2.8.2**。macOS 与 Windows 使用相同的三段应用版本号。
 
 ## 问题提取与整理
 

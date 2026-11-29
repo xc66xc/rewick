@@ -4,13 +4,36 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ServerHistory } from '../../src/main/services/server-history'
 import { defaultSettings } from '../../src/shared/defaults'
-import type { Settings } from '../../src/shared/types'
+import { answerStrategies, type SessionRecord, type Settings } from '../../src/shared/types'
 let directory: string
 const crypto = { isEncryptionAvailable: () => true, encryptString: (s: string) => Buffer.from(s.split('').reverse().join('')), decryptString: (b: Buffer) => b.toString().split('').reverse().join('') }
 const auth = async () => ({ settings: { ...defaultSettings, platform: { ...defaultSettings.platform, baseUrl: 'https://example.test', authenticated: true } } as Settings, secrets: { platformAccessToken: 'token', asrApiKey: '', llmApiKey: '', } })
 const record = { id: 'one', createdAt: '2026-09-12T10:00:00Z', title: '秘密面试内容', segments: [], answers: [] }
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'server-history-')) })
 afterEach(async () => { vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }) })
+it('preserves the model’s answer strategy through a restarted draft, upload and history detail', async () => {
+  const answer = { id: 'legacy', question: '面试问题', text: '口语回答', createdAt: record.createdAt, status: 'complete' as const }
+  const answers = [answer, ...answerStrategies.map(answerStrategy => ({ ...answer, id: answerStrategy, answerStrategy }))]
+  const input = { ...record, answers }
+  await new ServerHistory(directory, crypto, auth).saveDraft(input)
+
+  const restarted = new ServerHistory(directory, crypto, auth)
+  expect((await restarted.localDraft(record.id)).answers).toEqual(answers)
+  let uploaded: SessionRecord | undefined
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+    if (init.method === 'POST') uploaded = JSON.parse(String(init.body)).record
+    return Response.json({ version: 1, record: uploaded })
+  }))
+  await restarted.flush()
+  expect(uploaded?.answers).toEqual(answers)
+  expect((await restarted.detail(record.id)).answers).toEqual(answers)
+})
+it('keeps history readable when an answer contains an unrecognized optional strategy', async () => {
+  const answer = { id: 'future', question: '面试问题', text: '已有回答', createdAt: record.createdAt, status: 'complete' }
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ version: 1, record: { ...record, answers: [{ ...answer, answerStrategy: 'other' }] } })))
+  const history = new ServerHistory(directory, crypto, auth)
+  expect((await history.detail(record.id)).answers).toEqual([answer])
+})
 it('declares questions-v1 for history GETs while retaining both legacy and extracted snapshots', async () => {
   const question = '什么是 SSE？'
   const extracted = { resultFormat: 'questions-v1' as const, status: 'rewritten' as const, questions: [{ id: 'q1' as const, question, sourceTexts: ['模型整理的来源', '模型整理的来源'] }], reason: null, model: 'extract-model', durationMs: 15, platformVersion: 4 }
