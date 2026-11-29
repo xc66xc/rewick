@@ -357,7 +357,10 @@ export function useSession(bridge: DesktopBridge | undefined, settings: Settings
     }
     updateRecord(current => ({ ...current, answers: current.answers.map(answer => {
       if (answer.id !== event.requestId) return answer
-      if (event.kind === 'answer-delta') return { ...answer, text: answer.text + event.delta }
+      if (event.kind === 'answer-delta') return {
+        ...answer, text: answer.text + event.delta,
+        ...(event.answerStrategy ? { answerStrategy: event.answerStrategy } : {}),
+      }
       if (event.kind === 'answer-error') return { ...answer, preparationStage: undefined, status: 'error', error: event.message }
       return { ...answer, preparationStage: undefined, status: event.cancelled ? 'cancelled' : 'complete' }
     }) }))

@@ -1,6 +1,6 @@
 import { algorithmLanguages } from '../../shared/algorithm-answer'
 import { productionPlatformUrl } from '../../shared/platform-transport'
-import { previousTurnLimits } from '../../shared/types'
+import { answerStrategies, previousTurnLimits } from '../../shared/types'
 import { z } from 'zod'
 import { webSourceUrlSchema } from '../../shared/web-search'
 import { environmentSnapshotSchema } from './interview-validation'
@@ -158,6 +158,7 @@ export const sessionRecordSchema = z.object({
   answers: z.array(z.object({
     id: z.string().min(1).max(128), question: z.string().max(20_000), text: z.string().max(100_000),
     createdAt: timestamp, status: z.enum(['streaming', 'complete', 'cancelled', 'error']),
+    answerStrategy: z.enum(answerStrategies).optional().catch(undefined),
     mode: z.literal('algorithm').optional(), language: z.enum(algorithmLanguages).optional(),
     algorithmRootId: z.string().min(1).max(128).optional(),
     error: z.string().max(2000).optional(),

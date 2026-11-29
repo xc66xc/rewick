@@ -179,7 +179,10 @@ export interface ModelInputSnapshot {
   model: string
   messages: { role: 'system' | 'user'; content: string }[]
 }
+export const answerStrategies = ['ordinary', 'scenario', 'open'] as const
+export type AnswerStrategy = typeof answerStrategies[number]
 export interface Answer {
+  answerStrategy?: AnswerStrategy
   preparationStage?: 'question-rewrite' | 'retrieval'
   questionRewrite?: QuestionRewriteResult
   algorithmRootId?: string
@@ -247,7 +250,7 @@ export type AppEvent =
   | { kind: 'answer-preparing'; requestId: string; stage: 'question-rewrite' | 'retrieval'; questionRewrite?: QuestionRewriteResult }
   | { kind: 'answer-context'; requestId: string; interviewTarget: InterviewTarget; retrieval: RetrievalContext; interviewEnvironment?: InterviewEnvironmentSnapshot; questionRewrite?: QuestionRewriteResult }
   | { kind: 'answer-request'; requestId: string; modelInput: ModelInputSnapshot }
-  | { kind: 'answer-delta'; requestId: string; delta: string }
+  | { kind: 'answer-delta'; requestId: string; delta: string; answerStrategy?: AnswerStrategy }
   | { kind: 'answer-done'; requestId: string; cancelled: boolean }
   | { kind: 'answer-error'; requestId: string; message: string }
   | { kind: 'shortcut'; action: 'answer' | 'toggle-source' | 'screenshot' }

@@ -20,6 +20,28 @@ const successfulRewriteCases = [
   { name: 'questions-v1 extraction', result: extractedRewrite, questions: ['请介绍自己的项目经历。', '项目中遇到了哪些挑战？'] },
 ]
 afterEach(() => { cleanup(); vi.unstubAllEnvs() })
+it.each([false, true])('shows the reported strategy next to the spoken answer, compact=%s', compact => {
+  vi.stubEnv('DEV', false)
+  const { rerender } = render(<AnswerCard answer={{ ...answer, answerStrategy: 'scenario', status: 'streaming' }} index={1} compact={compact} />)
+  expect(screen.getByText('口语回答').nextElementSibling).toBe(screen.getByText('场景题'))
+
+  rerender(<AnswerCard answer={{ ...answer, answerStrategy: 'open' }} index={1} compact={compact} />)
+  expect(screen.getByText('口语回答').nextElementSibling).toBe(screen.getByText('开放题'))
+  expect(screen.queryByText('场景题')).toBeNull()
+})
+it.each([
+  { name: 'legacy answer' },
+  { name: 'ordinary answer', answerStrategy: 'ordinary' },
+  { name: 'failed answer', answerStrategy: 'scenario', status: 'error' },
+  { name: 'stopped answer', answerStrategy: 'open', status: 'cancelled' },
+  { name: 'algorithm answer', answerStrategy: 'scenario', mode: 'algorithm' },
+] satisfies Array<Partial<Answer> & { name: string }>)('omits strategy labels for a $name even if the question mentions one', ({ name: _name, ...state }) => {
+  const sample: Answer = { ...answer, question: '我有一个场景题，你会怎么设计？', ...state }
+  const { rerender } = render(<AnswerCard answer={sample} index={1} />)
+  expect(screen.queryByText(/^(场景题|开放题)$/)).toBeNull()
+  rerender(<AnswerCard answer={sample} index={1} compact />)
+  expect(screen.queryByText(/^(场景题|开放题)$/)).toBeNull()
+})
 it.each([false, true])('hides model input in production, compact=%s', compact => {
   vi.stubEnv('DEV', false)
   render(<AnswerCard answer={answer} index={1} compact={compact} />)
