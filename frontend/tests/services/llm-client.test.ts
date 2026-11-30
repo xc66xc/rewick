@@ -10,6 +10,12 @@ import { onSessionFault } from '../../src/main/services/session-fault'
 let server: Server | undefined
 let client: LlmClient | undefined
 const request: AnswerRequest = { requestId: 'answer-one', question: '如何设计缓存？', transcript: '面试官：请介绍缓存。' }
+const preparedAnswer = '1. 我会先按请求 ID 查询支付单。\n2. 超过 30 秒仍未确认时，用同一单号查渠道状态。'
+const preparedSection = {
+  source: 'platform', documentId: 'payments', revision: 1, name: '面试问答.md', kind: 'personal',
+  chunkId: 'retry', sectionPath: '支付 → 重试怎么办', contextExpansion: 'parent',
+  text: '支付 → 重试怎么办\n' + preparedAnswer,
+} satisfies RetrievalContext['excerpts'][number]
 async function serve(handler: (request: IncomingMessage, response: ServerResponse) => void): Promise<Settings> {
   server = createServer(handler)
   await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', resolve))
@@ -73,7 +79,7 @@ describe('LlmClient', () => {
     const events: AppEvent[] = []
     client = new LlmClient(settings, 'test-key', event => events.push(event))
     await client.generate({ ...request, mode: 'algorithm', language: 'Java', algorithmContext: '之前的题目与解答', transcript: 'private transcript',
-      previousTurn: { question: '我有一个开放题。', answer: 'private interview answer' } })
+      previousTurn: { question: '我有一个开放题。', answer: 'private interview answer' } }, { status: 'ready', excerpts: [preparedSection] })
     const sent = JSON.parse(String(fetcher.mock.calls[0][1]?.body))
     expect(sent.messages[0].content).toContain('完整可用的代码')
     expect(sent.messages[0].content).toContain('Java')
@@ -82,6 +88,7 @@ describe('LlmClient', () => {
     expect(JSON.stringify(sent)).not.toContain('private transcript')
     expect(JSON.stringify(sent)).not.toContain('previousTurn')
     expect(JSON.stringify(sent)).not.toContain('private interview answer')
+    expect(JSON.stringify(sent)).not.toContain(preparedSection.sectionPath)
     expect(JSON.stringify(sent)).not.toContain('[[rewick:')
     expect(events.find(event => event.kind === 'answer-delta')).toEqual({ kind: 'answer-delta', requestId: request.requestId, delta: algorithmBody })
   })
@@ -100,6 +107,45 @@ describe('LlmClient', () => {
       { kind: 'answer-delta', requestId: request.requestId, delta: '再看队列。' },
     ])
     expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it('passes the section heading and available text to one final call and preserves the model’s formatted speech', async () => {
+    const chunks = ['[[rewick:scenario]]\n', preparedAnswer]
+    const stream = chunks.map(content => 'data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\n').join('')
+    const fetcher = vi.fn(async (_url: string, _options: RequestInit) => new Response(stream + 'data: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } }))
+    vi.stubGlobal('fetch', fetcher)
+    const events: AppEvent[] = []
+    const question = '我出个场景题，付款等太久又点了一次，你会怎么处理？'
+    client = new LlmClient({ ...defaultSettings, answerStyle: 'concise' }, 'test-key', event => events.push(event))
+    await client.generate({ ...request, question }, { status: 'ready', excerpts: [preparedSection] })
+
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    const { messages } = JSON.parse(String(fetcher.mock.calls[0][1].body))
+    expect(JSON.parse(messages[1].content)).toMatchObject({ question, referenceContext: [{
+      source: 'platform', kind: 'personal', sectionPath: preparedSection.sectionPath,
+      contextExpansion: 'parent', text: preparedSection.text,
+    }] })
+    expect(messages[0].content).toContain('直接输出对应原答')
+    expect(messages[0].content).not.toContain(preparedSection.text)
+    expect(events.find(event => event.kind === 'answer-request')?.modelInput.messages).toEqual(messages)
+    const deltas = events.filter(event => event.kind === 'answer-delta')
+    expect(deltas[0].answerStrategy).toBe('scenario')
+    expect(deltas.map(event => event.delta).join('')).toBe(preparedAnswer)
+  })
+
+  it('uses the existing speech instructions for web-only or untitled evidence', async () => {
+    const fetcher = vi.fn(async (_url: string, _options: RequestInit) => Response.json({ choices: [{ message: { content: '回答。' } }] }))
+    vi.stubGlobal('fetch', fetcher)
+    client = new LlmClient(defaultSettings, 'test-key', () => undefined)
+    await client.generate(request)
+    const web = { source: 'web' as const, documentId: 'web-one', chunkId: 'w1', revision: 1, kind: 'technical' as const,
+      name: '网页', title: request.question, url: 'https://example.test/caching', text: '网页证据' }
+    await client.generate(request, { status: 'ready', excerpts: [web, { ...web, chunkId: 'w2', generatedSummary: true, text: '联网摘要' }] })
+    await client.generate(request, { status: 'ready', excerpts: [{ ...preparedSection, sectionPath: '', name: request.question }] })
+    const [empty, online, untitled] = fetcher.mock.calls.map(call => JSON.parse(String(call[1].body)).messages)
+    expect(empty[0].content).not.toContain('直接输出对应原答')
+    expect(online[0].content).toBe(empty[0].content)
+    expect(untitled[0].content).toBe(empty[0].content)
   })
 
   it.each(['] ', ' ', ''])('streams the inline body of an unclosed marker as it arrives (separator %j)', async separator => {
