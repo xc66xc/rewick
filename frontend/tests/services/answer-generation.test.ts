@@ -56,7 +56,8 @@ function fixture(options: { enabled?: boolean; source?: 'platform' | 'custom'; w
     if (response !== undefined) return response
     if (init.method === 'DELETE') return new Response(null, { status: 204 })
     if (url.endsWith('/questions/rewrite')) return Response.json(options.questions ? { ...rewriteResult, question: undefined, resultFormat: 'questions-v1', questions: options.questions } : rewriteResult)
-    if (url.endsWith('/references/search/batch')) return Response.json({ status: 'ready', excerpts: options.questions?.map(question => ({ ...excerpt, excerptId: `ref-${question.id}`, questionIds: [question.id], text: `${question.id}的资料正文` })) ?? [],
+    if (url.endsWith('/references/search/batch')) return Response.json({ status: 'ready', excerpts: options.questions?.map(question => ({ ...excerpt, excerptId: `ref-${question.id}`, questionIds: [question.id],
+      sectionPath: `面试准备 → ${question.question}`, contextExpansion: 'child', text: `${question.id}的资料正文` })) ?? [],
       queries: options.questions?.map(question => ({ questionId: question.id, status: 'ready', excerptIds: [`ref-${question.id}`] })) ?? [], policyVersion: 9, platformVersion: 8 })
     if (url.endsWith('/references/search')) return Response.json({ status: 'ready', excerpts: [excerpt] })
     if (url.endsWith('/web-search')) return Response.json({ status: 'ready', excerpts: [{ ...excerpt, source: 'web', documentId: 'web-one', chunkId: 'web-chunk', name: '网页', url: 'https://source.example.test/page' }] })
@@ -139,6 +140,9 @@ describe('production multi-question answer orchestration', () => {
     expect(input).not.toHaveProperty('rewrittenQuestion')
     expect(input.questionRetrieval).toHaveLength(count)
     expect(input.questionRetrieval.every((query: { excerptIds: string[] }) => query.excerptIds.length >= 2)).toBe(true)
+    expect(input.referenceContext.filter((row: { source: string }) => row.source === 'platform')).toEqual(
+      questions.map(question => expect.objectContaining({ excerptId: `ref-${question.id}`, questionIds: [question.id],
+        sectionPath: `面试准备 → ${question.question}`, contextExpansion: 'child', text: `${question.id}的资料正文` })))
     expect(input.referenceContext.filter((row: { source: string }) => row.source === 'web')).toHaveLength(count)
     expect(f.events.find(event => event.kind === 'answer-context')).not.toHaveProperty('retrieval.hybrid')
   })
